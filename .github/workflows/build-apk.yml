@@ -24,7 +24,87 @@ jobs:
           channel: 'stable'
 
       - name: Generate Android platform files
-        run: flutter create . --org com.desisocial --project-name desi_social
+        run: flutter create . --org com.example --project-name desi_social --platforms=android
+
+      - name: Add google-services.json from GitHub Secret
+        env:
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+        run: |
+          if [ -z "$GOOGLE_SERVICES_JSON" ]; then
+            echo "ERROR: GOOGLE_SERVICES_JSON secret khali ya missing hai."
+            exit 1
+          fi
+          mkdir -p android/app
+          printf '%s' "$GOOGLE_SERVICES_JSON" > android/app/google-services.json
+          python3 - <<'PY'
+          import json, sys
+          with open("android/app/google-services.json", encoding="utf-8") as f:
+              data = json.load(f)
+          pkgs = [
+              c.get("client_info", {}).get("android_client_info", {}).get("package_name")
+              for c in data.get("client", [])
+          ]
+          if "com.example.desi_social" not in pkgs:
+              print(f"ERROR: Package name mismatch! Secret mein ye package names hain: {pkgs}")
+              sys.exit(1)
+          print("google-services.json verified for com.example.desi_social")
+          PY
+
+      - name: Add Firebase Gradle plugin
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, sys
+
+          def add_plugin(path_str, plugin_line, marker):
+              p = pathlib.Path(path_str)
+              if not p.exists():
+                  return False
+              text = p.read_text(encoding="utf-8")
+              if marker in text:
+                  print(f"Already present in {p}")
+                  return True
+              m = re.search(r'^plugins\s*\{', text, flags=re.MULTILINE)
+              if not m:
+                  return False
+              i = m.end()
+              depth = 1
+              while i < len(text) and depth > 0:
+                  if text[i] == '{':
+                      depth += 1
+                  elif text[i] == '}':
+                      depth -= 1
+                  i += 1
+              if depth != 0:
+                  raise RuntimeError(f"Unclosed plugins block in {p}")
+              close_idx = i - 1
+              prefix = "" if text[:close_idx].endswith("\n") else "\n"
+              p.write_text(
+                  text[:close_idx] + f"{prefix}    {plugin_line}\n" + text[close_idx:],
+                  encoding="utf-8",
+              )
+              print(f"Patched {p}")
+              return True
+
+          kts_root_line = 'id("com.google.gms.google-services") version "4.6.0" apply false'
+          groovy_root_line = 'id "com.google.gms.google-services" version "4.6.0" apply false'
+          root_patched = (
+              add_plugin("android/settings.gradle.kts", kts_root_line, "com.google.gms.google-services")
+              or add_plugin("android/settings.gradle", groovy_root_line, "com.google.gms.google-services")
+              or add_plugin("android/build.gradle.kts", kts_root_line, "com.google.gms.google-services")
+              or add_plugin("android/build.gradle", groovy_root_line, "com.google.gms.google-services")
+          )
+          if not root_patched:
+              print("ERROR: Root Gradle plugins block nahi mila.")
+              sys.exit(1)
+
+          app_patched = (
+              add_plugin("android/app/build.gradle.kts", 'id("com.google.gms.google-services")', "com.google.gms.google-services")
+              or add_plugin("android/app/build.gradle", 'id "com.google.gms.google-services"', "com.google.gms.google-services")
+          )
+          if not app_patched:
+              print("ERROR: App Gradle plugins block nahi mila.")
+              sys.exit(1)
+          PY
 
       - name: Get dependencies
         run: flutter pub get
@@ -32,8 +112,23 @@ jobs:
       - name: Build Release APK
         run: flutter build apk --release
 
+      - name: Print APK SHA fingerprints
+        run: |
+          APK="build/app/outputs/flutter-apk/app-release.apk"
+          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          APKSIGNER=""
+          if [ -n "$SDK" ] && [ -d "$SDK/build-tools" ]; then
+            APKSIGNER=$(find "$SDK/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)
+          fi
+          if [ -n "$APKSIGNER" ]; then
+            "$APKSIGNER" verify --print-certs "$APK" | grep -E "SHA-1|SHA-256" || true
+          else
+            keytool -printcert -jarfile "$APK" | grep -E "SHA1:|SHA256:" || true
+          fi
+
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: desi-social-apk
           path: build/app/outputs/flutter-apk/app-release.apk
+
